@@ -79,9 +79,11 @@ static int setup(psc_journal *j,psc_j_store s,uint64_t rev,psc_schedule sched) {
     memset(j,0,sizeof(*j)); j->store=s;
     return s.load && s.commit && rev && valid_schedule(sched);
 }
-psc_j_rc psc_journal_open(psc_journal *j,psc_j_store s,uint64_t rev,psc_schedule sched) {
+psc_j_rc psc_journal_open_current(psc_journal *j,psc_j_store s) {
     uint8_t data[PSC_JOURNAL_BYTES];
-    if(!setup(j,s,rev,sched)) return PSC_J_INVALID;
+    if(!j) return PSC_J_INVALID;
+    memset(j,0,sizeof(*j)); j->store=s;
+    if(!s.load || !s.commit) return PSC_J_INVALID;
     int rc=s.load(s.ctx,data);
     if(rc==1) return PSC_J_ABSENT;
     if(rc==2) return PSC_J_CORRUPT;
@@ -89,8 +91,17 @@ psc_j_rc psc_journal_open(psc_journal *j,psc_j_store s,uint64_t rev,psc_schedule
     psc_j_record r;
     psc_j_rc d=psc_journal_decode(data,&r);
     if(d!=PSC_J_OK) return d;
-    if(r.revision!=rev || !same_schedule(r.schedule,sched)) return PSC_J_MISMATCH;
     j->record=r; j->usable=1; return PSC_J_OK;
+}
+psc_j_rc psc_journal_open(psc_journal *j,psc_j_store s,uint64_t rev,psc_schedule sched) {
+    if(!setup(j,s,rev,sched)) return PSC_J_INVALID;
+    psc_j_rc rc=psc_journal_open_current(j,s);
+    if(rc!=PSC_J_OK) return rc;
+    if(j->record.revision!=rev || !same_schedule(j->record.schedule,sched)) {
+        memset(&j->record,0,sizeof(j->record));
+        j->usable=0; return PSC_J_MISMATCH;
+    }
+    return PSC_J_OK;
 }
 psc_j_rc psc_journal_provision(psc_journal *j,psc_j_store s,uint64_t rev,psc_schedule sched,uint64_t now) {
     uint8_t data[PSC_JOURNAL_BYTES];
@@ -150,6 +161,12 @@ psc_j_rc psc_journal_recover(psc_journal *j) {
     if(j->owned_reservation) return PSC_J_BUSY;
     return transition(j,PSC_J_INTERRUPTED,j->record.due_s);
 }
+static uint64_t clock_advance_limit(psc_schedule sched) {
+    /* Both operands are uint32_t. Widen BEFORE multiplying/adding so even
+     * the largest valid interval and grace cannot wrap. */
+    uint64_t span=UINT64_C(2)*sched.interval_s+sched.grace_s;
+    return span>PSC_CLOCK_ADVANCE_FLOOR_S?span:PSC_CLOCK_ADVANCE_FLOOR_S;
+}
 psc_j_rc psc_journal_begin(psc_journal *j,psc_observation o,psc_result *out) {
     if(!out) return PSC_J_INVALID;
     *out=(psc_result){PSC_INVALID,0};
@@ -163,13 +180,26 @@ psc_j_rc psc_journal_begin(psc_journal *j,psc_observation o,psc_result *out) {
             *out=(psc_result){PSC_CLOCK_BACKWARD,0}; return PSC_J_OK;
         }
         if(o.now_s>j->record.clock_anchor_s &&
-           o.now_s-j->record.clock_anchor_s>PSC_MAX_CLOCK_ADVANCE_S) {
+           o.now_s-j->record.clock_anchor_s>clock_advance_limit(j->record.schedule)) {
             *out=(psc_result){PSC_CLOCK_FORWARD,0}; return PSC_J_OK;
         }
     }
     o.last_reserved_due_s=j->record.due_s;
     psc_result d=psc_schedule_decide(j->record.schedule,o);
-    if(d.decision!=PSC_READY) { *out=d; return PSC_J_OK; }
+    if(d.decision!=PSC_READY) {
+        /* Track fresh in-range time even if battery, busy, or timing forbid
+         * a patrol. Invalid or backward samples cannot advance the anchor.
+         * Coalesce writes; generation stays odd and due/state are unchanged. */
+        if(o.clock_valid && o.now_s>j->record.clock_anchor_s &&
+           o.now_s-j->record.clock_anchor_s>=PSC_CLOCK_CHECKPOINT_S) {
+            if(j->record.generation>UINT64_MAX-2) return PSC_J_INVALID;
+            psc_j_record checkpoint=j->record;
+            checkpoint.clock_anchor_s=o.now_s; checkpoint.generation+=2;
+            psc_j_rc saved=store_record(j,&checkpoint);
+            if(saved!=PSC_J_OK) return saved;
+        }
+        *out=d; return PSC_J_OK;
+    }
     if(j->record.generation==UINT64_MAX) return PSC_J_INVALID;
     psc_j_record reserved=j->record;
     reserved.state=PSC_J_RESERVED; reserved.due_s=d.due_s; reserved.generation++;

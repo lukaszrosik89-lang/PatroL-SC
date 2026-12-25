@@ -200,6 +200,130 @@ int main(void) {
     CHECK(psc_journal_open(&reboot,store(&ambiguous),72,s)==PSC_J_OK);
     CHECK(psc_journal_begin(&reboot,observation(100002),&r)==PSC_J_OK && r.decision==PSC_WAIT);
 
+    /* Revision audit: trusted wakes must advance the anchor even with no
+     * accepted slots. The preferred 3 h / 30 min configuration must recover
+     * automatically after prolonged low battery, while coalescing writes. */
+    const psc_schedule three_hours={100000,10800,1800,20};
+    fake_disk low={0};
+    CHECK(psc_journal_provision(&j,store(&low),7,three_hours,100000)==PSC_J_OK);
+    for(unsigned i=1;i<=100;i++) {
+        psc_observation t=observation(100000+i*UINT64_C(900));t.battery_pct=0;
+        CHECK(psc_journal_begin(&j,t,&r)==PSC_J_OK);
+        CHECK(r.decision==PSC_LOW_BATTERY || r.decision==PSC_EXPIRED);
+        CHECK(j.record.state==PSC_J_EMPTY && j.record.due_s==0);
+        /* Untrusted or backward samples cannot advance clock metadata. */
+        const uint64_t anchor=j.record.clock_anchor_s;
+        t.clock_valid=0;t.now_s+=UINT64_C(1000000000);
+        CHECK(psc_journal_begin(&j,t,&r)==PSC_J_OK && r.decision==PSC_CLOCK_UNKNOWN);
+        CHECK(j.record.clock_anchor_s==anchor);
+        CHECK(psc_journal_open_current(&j,store(&low))==PSC_J_OK);
+    }
+    CHECK(low.commits==5); /* provision + four six-hour checkpoints, no reservation */
+    CHECK(j.record.clock_anchor_s==186400);
+    CHECK(psc_journal_begin(&j,observation(197200),&r)==PSC_J_OK &&
+          r.decision==PSC_READY && r.due_s==197200);
+    CHECK(psc_journal_finish(&j,r.due_s,PSC_J_COMPLETED)==PSC_J_OK);
+    /* Uncertain checkpoint writes are fail-closed, and never consume a slot. */
+    for(int fail=1;fail<=4;fail++) {
+        fake_disk chk={0};CHECK(psc_journal_provision(&j,store(&chk),7,three_hours,100000)==PSC_J_OK);
+        chk.failure=fail;psc_observation t=observation(121600);t.battery_pct=0;
+        CHECK(psc_journal_begin(&j,t,&r)==PSC_J_IO && r.decision==PSC_INVALID && !j.usable);
+        chk.failure=0;chk.bad_load=0;
+        if(fail==3) {CHECK(psc_journal_open_current(&reboot,store(&chk))==PSC_J_CORRUPT);continue;}
+        CHECK(psc_journal_open_current(&reboot,store(&chk))==PSC_J_OK);
+        CHECK(reboot.record.due_s==0 && reboot.record.state==PSC_J_EMPTY);
+        CHECK(reboot.record.clock_anchor_s==(fail==1?100000u:121600u));
+    }
+    /* A daily schedule tolerates a 24h gap with ±30 s jitter, including an
+     * early wake before the due time. A 48h interval must not be rejected
+     * by a fixed 24h threshold. */
+    psc_schedule daily={100000,86400,1800,20};
+    fake_disk day={0};CHECK(psc_journal_provision(&j,store(&day),7,daily,100000)==PSC_J_OK);
+    for(unsigned i=0;i<8;i++){
+        uint64_t due=daily.first_due_s+i*(uint64_t)daily.interval_s;
+        if(i==3) {
+            CHECK(psc_journal_begin(&j,observation(due-30),&r)==PSC_J_OK &&
+                  r.decision==PSC_WAIT);
+        }
+        uint64_t now=due+(i%2?30u:0u);
+        CHECK(psc_journal_begin(&j,observation(now),&r)==PSC_J_OK &&
+              r.decision==PSC_READY && r.due_s==due);
+        CHECK(psc_journal_finish(&j,due,PSC_J_COMPLETED)==PSC_J_OK);
+        CHECK(psc_journal_open_current(&j,store(&day))==PSC_J_OK);
+    }
+    psc_schedule two_days={100000,172800,1800,20};
+    fake_disk twice={0};CHECK(psc_journal_provision(&j,store(&twice),7,two_days,100000)==PSC_J_OK);
+    CHECK(psc_journal_begin(&j,observation(100000),&r)==PSC_J_OK && r.decision==PSC_READY);
+    CHECK(psc_journal_finish(&j,100000,PSC_J_COMPLETED)==PSC_J_OK);
+    CHECK(psc_journal_open_current(&j,store(&twice))==PSC_J_OK);
+    CHECK(psc_journal_begin(&j,observation(272830),&r)==PSC_J_OK &&
+          r.decision==PSC_READY && r.due_s==272800);
+    CHECK(psc_journal_finish(&j,r.due_s,PSC_J_COMPLETED)==PSC_J_OK);
+    /* Widen before arithmetic: max uint32_t interval and grace, valid due. */
+    psc_schedule giant={1000,UINT32_MAX,UINT32_MAX-1,20};
+    fake_disk wide={0};CHECK(psc_journal_provision(&j,store(&wide),7,giant,1000)==PSC_J_OK);
+    uint64_t big_due=UINT64_C(1000)+UINT32_MAX;
+    CHECK(psc_journal_begin(&j,observation(big_due),&r)==PSC_J_OK &&
+          r.decision==PSC_READY && r.due_s==big_due);
+    CHECK(psc_journal_finish(&j,big_due,PSC_J_COMPLETED)==PSC_J_OK);
+    /* Long power-off: caller obtains independent verified UTC, reanchors,
+     * refreshes battery/busy and then retries. Suspect time alone never grants. */
+    fake_disk outage={0};CHECK(psc_journal_provision(&j,store(&outage),7,three_hours,100000)==PSC_J_OK);
+    CHECK(psc_journal_begin(&j,observation(197200),&r)==PSC_J_OK && r.decision==PSC_CLOCK_FORWARD);
+    CHECK(j.record.state==PSC_J_EMPTY && outage.commits==1);
+    /* Independently verified UTC is 15 s later than the rejected RTC sample. */
+    CHECK(psc_journal_confirm_clock(&j,197215)==PSC_J_OK);
+    CHECK(psc_journal_open_current(&j,store(&outage))==PSC_J_OK);
+    psc_observation fresh=observation(197215);fresh.busy=1;
+    CHECK(psc_journal_begin(&j,fresh,&r)==PSC_J_OK && r.decision==PSC_BUSY);
+    fresh.busy=0;
+    CHECK(psc_journal_begin(&j,fresh,&r)==PSC_J_OK && r.decision==PSC_READY && r.due_s==197200);
+    CHECK(psc_journal_finish(&j,r.due_s,PSC_J_COMPLETED)==PSC_J_OK);
+    /* Atomic schedule ownership eliminates a second config-file commit.
+     * Each possible store boundary reopens exactly the prior or new full
+     * revision+schedule+watermark, never a mixture. Corruption fails closed.
+     * Explicit open(expected) keeps the original strict mismatch rule. */
+    const psc_schedule altered={100005,10800,1800,35};
+    for(int fail=0;fail<=4;fail++) {
+        fake_disk tx={0};CHECK(psc_journal_provision(&j,store(&tx),7,s,100000)==PSC_J_OK);
+        CHECK(psc_journal_begin(&j,observation(100000),&r)==PSC_J_OK && r.decision==PSC_READY);
+        CHECK(psc_journal_finish(&j,100000,PSC_J_COMPLETED)==PSC_J_OK);
+        tx.failure=fail;
+        psc_j_rc rc=psc_journal_migrate(&j,8,altered,100010);
+        CHECK(rc==(fail?PSC_J_IO:PSC_J_OK));
+        if(fail) {
+            CHECK(!j.usable);
+            CHECK(psc_journal_begin(&j,observation(100010),&r)==PSC_J_INVALID);
+        }
+        /* Simulated power loss: reset handle and restore store availability.
+         * fail1 before replace, fail2 after replacement but unknown commit,
+         * fail3 corrupt replacement, fail4 durable replacement/readback fails. */
+        tx.failure=0;tx.bad_load=0;
+        if(fail==3) {
+            CHECK(psc_journal_open_current(&reboot,store(&tx))==PSC_J_CORRUPT);
+            CHECK(!reboot.usable);
+            CHECK(psc_journal_provision(&reboot,store(&tx),8,altered,100010)==PSC_J_EXISTS);
+            continue;
+        }
+        CHECK(psc_journal_open_current(&reboot,store(&tx))==PSC_J_OK);
+        const int old=(fail==1);
+        CHECK(reboot.record.revision==(old?7u:8u));
+        CHECK(reboot.record.schedule.first_due_s==(old?s.first_due_s:altered.first_due_s));
+        CHECK(reboot.record.schedule.interval_s==(old?s.interval_s:altered.interval_s));
+        CHECK(reboot.record.schedule.grace_s==(old?s.grace_s:altered.grace_s));
+        CHECK(reboot.record.schedule.min_battery_pct==(old?s.min_battery_pct:altered.min_battery_pct));
+        CHECK(reboot.record.due_s==(old?100000u:100010u));
+        CHECK(psc_journal_open(&j,store(&tx),old?8:7,old?altered:s)==PSC_J_MISMATCH);
+        CHECK(!j.usable);
+        /* Both possible durable states refuse another patrol at migration. */
+        CHECK(psc_journal_begin(&reboot,observation(100015),&r)==PSC_J_OK && r.decision==PSC_WAIT);
+        uint64_t next=old?107200:110805;
+        CHECK(psc_journal_begin(&reboot,observation(next),&r)==PSC_J_OK &&
+              r.decision==PSC_READY && r.due_s==next);
+        CHECK(psc_journal_finish(&reboot,next,PSC_J_COMPLETED)==PSC_J_OK);
+    }
+    CHECK(psc_journal_open_current(NULL,store(&low))==PSC_J_INVALID);
+
     /* Deterministic stress traces: many reboot, power-loss, busy, and
      * clock/battery cases, with action IDs checked before each side effect. */
     uint32_t rng=0x5c261225u;unsigned actions=0;
@@ -249,27 +373,41 @@ int main(void) {
     CHECK(psc_journal_begin(&reboot,observation(107200),&r)==PSC_J_OK && r.decision==PSC_READY);
     CHECK(psc_journal_finish(&reboot,107200,PSC_J_COMPLETED)==PSC_J_OK);
     CHECK(psc_journal_open(&j,ps,77,s)==PSC_J_OK && j.record.state==PSC_J_COMPLETED);
+    /* Real POSIX adapter: revision and schedule are recovered from the
+     * same durable replacement as the migrated consumption cutoff. */
+    CHECK(psc_journal_migrate(&j,78,altered,108000)==PSC_J_OK);
+    CHECK(close(fd)==0);
+    fd=open(dir,O_RDONLY|O_DIRECTORY);CHECK(fd>=0);p.dirfd=fd;
+    CHECK(psc_journal_open_current(&reboot,ps)==PSC_J_OK);
+    CHECK(reboot.record.revision==78 && reboot.record.schedule.first_due_s==altered.first_due_s);
+    CHECK(reboot.record.schedule.interval_s==altered.interval_s &&
+          reboot.record.schedule.grace_s==altered.grace_s &&
+          reboot.record.schedule.min_battery_pct==altered.min_battery_pct);
+    CHECK(reboot.record.due_s==108000 && reboot.record.state==PSC_J_WATERMARK);
+    CHECK(psc_journal_open(&j,ps,77,s)==PSC_J_MISMATCH && !j.usable);
+    CHECK(psc_journal_begin(&reboot,observation(108001),&r)==PSC_J_OK &&
+          (r.decision==PSC_WAIT || r.decision==PSC_EXPIRED));
     int file=openat(fd,"patrol.journal",O_WRONLY|O_TRUNC);CHECK(file>=0);
     CHECK(write(file,"bad",3)==3);CHECK(close(file)==0);
     CHECK(psc_journal_open(&j,ps,77,s)==PSC_J_CORRUPT);
     CHECK(psc_journal_provision(&j,ps,77,s,100000)==PSC_J_EXISTS);
-    CHECK(psc_journal_reset_corrupt(&j,ps,78,s,108000)==PSC_J_OK);
+    CHECK(psc_journal_reset_corrupt(&j,ps,79,s,108000)==PSC_J_OK);
     CHECK(j.record.state==PSC_J_WATERMARK && j.record.due_s==108000);
-    file=openat(fd,"patrol.journal.corrupt.78",O_RDONLY);CHECK(file>=0);
+    file=openat(fd,"patrol.journal.corrupt.79",O_RDONLY);CHECK(file>=0);
     char backup[4]={0};CHECK(read(file,backup,sizeof(backup))==3 && strcmp(backup,"bad")==0);
     CHECK(close(file)==0);
-    CHECK(psc_journal_open(&reboot,ps,78,s)==PSC_J_OK && reboot.record.due_s==108000);
+    CHECK(psc_journal_open(&reboot,ps,79,s)==PSC_J_OK && reboot.record.due_s==108000);
     CHECK(psc_journal_begin(&reboot,observation(108001),&r)==PSC_J_OK && r.decision==PSC_WAIT);
     /* Archive name collision refuses reset and preserves previous archives. */
     file=openat(fd,"patrol.journal",O_WRONLY|O_TRUNC);CHECK(file>=0);
     CHECK(write(file,"bad2",4)==4);CHECK(close(file)==0);
-    CHECK(psc_journal_reset_corrupt(&j,ps,78,s,108000)==PSC_J_IO);
-    CHECK(psc_journal_open(&reboot,ps,78,s)==PSC_J_CORRUPT);
-    file=openat(fd,"patrol.journal.corrupt.78",O_RDONLY);CHECK(file>=0);
+    CHECK(psc_journal_reset_corrupt(&j,ps,79,s,108000)==PSC_J_IO);
+    CHECK(psc_journal_open(&reboot,ps,79,s)==PSC_J_CORRUPT);
+    file=openat(fd,"patrol.journal.corrupt.79",O_RDONLY);CHECK(file>=0);
     memset(backup,0,sizeof(backup));CHECK(read(file,backup,sizeof(backup))==3 && strcmp(backup,"bad")==0);
     CHECK(close(file)==0);
     /* Remove only files created by this run in its private directory. */
-    CHECK(unlinkat(fd,"patrol.journal.corrupt.78",0)==0);
+    CHECK(unlinkat(fd,"patrol.journal.corrupt.79",0)==0);
     CHECK(unlinkat(fd,"patrol.journal",0)==0);CHECK(close(fd)==0);CHECK(rmdir(dir)==0);
 
     printf("journal: %u checks, including 544 single-bit corruption tests and real POSIX persistence\n",checks);
