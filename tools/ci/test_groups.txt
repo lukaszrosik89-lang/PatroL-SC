@@ -87,3 +87,4 @@ native timesync_test.sh
 shell av100_app2_test.sh
 native aux_aic_ota_test.sh
 native installer_setupd_test.sh
+native patrol_sc_test.sh
