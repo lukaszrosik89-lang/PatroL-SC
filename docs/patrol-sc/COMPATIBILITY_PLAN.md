@@ -38,3 +38,7 @@ For scheduling we can progress immediately: the journal and POSIX reference
 adapter are host-only. Their storage durability assumptions must be validated on
 the actual device before use. Android UI can be designed and developed against
 capability contracts with simulated hardware before real integration.
+
+## Implemented host evidence gate
+
+`experimental/patrol-sc/compat_check.py` compares only an explicitly supplied local JSON evidence manifest (size and SHA-256 for SPL, DTB, KERNEL, APP2) with the frozen `compose.py` baseline without importing it. It reports match/mismatch per partition and never writes an image or authorizes boot or flashing. Nine synthetic unit tests plus positive/negative comparison with the frozen source pass. Actual owner fingerprints remain unknown; no new board profile is approved.
