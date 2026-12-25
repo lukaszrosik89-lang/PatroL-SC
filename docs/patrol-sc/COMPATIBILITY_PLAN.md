@@ -1,5 +1,7 @@
 # Independent hardware compatibility work
 
+> Historical design notes. The [current development plan](PLAN.md) supersedes this document's sequencing and status; detailed design remains for reference.
+
 OpenLSC is a frozen starting point, not a dependency for future feature work.
 PatroL-SC owns its own compatibility analysis, tests and patches on its
 development branch, with the original upstream credit and licence retained.

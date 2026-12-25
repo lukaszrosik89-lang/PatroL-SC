@@ -1,4 +1,14 @@
-# OpenLSC
+# PatroL-SC / PatroL-SmartCamera
+
+PatroL-SC is an independent experimental fork of [OpenLSC](https://github.com/openlsc/firmware), targeting a full local smart-camera companion with autonomous scheduled patrols.
+It preserves the upstream MIT licence, credits and third-party notices.
+The host scheduler, journal and compatibility checker are experimental and no PatroL-SC firmware has been run on a camera.
+There is no PatroL-SC binary, device compatibility guarantee or installer; the installation material below describes the inherited upstream project, not a recommendation to install on a PatroL-SC target.
+Read the [development plan](docs/patrol-sc/PLAN.md) and [host prototype](experimental/patrol-sc/README.md) for the current work on the development branch.
+
+---
+
+## Inherited OpenLSC documentation
 
 Open, local-only firmware for LSC Smart Connect cameras (sold at Action), built on Anyka SoCs.
 No cloud, no account, no vendor app: the camera streams, records and is configured on your own network.

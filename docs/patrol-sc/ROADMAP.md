@@ -1,5 +1,7 @@
 # PatroL-SC / PatroL-SmartCamera — development scope
 
+> Historical design notes. The [current development plan](PLAN.md) supersedes this document's sequencing and status; detailed design remains for reference.
+
 Status: experimental, no releases, no device compatibility claims. After the [stock diagnostic](STOCK_DIAGNOSTIC_2026-12-25.md), on-camera autonomy is the primary direction; factory Tuya LAN is optional and unverified. OpenLSC is a frozen source baseline, not a dependency for future changes. [Independent compatibility plan](COMPATIBILITY_PLAN.md). This is an independent fork of OpenLSC; upstream credits, MIT licence and third-party notices are retained. The official vendor application and firmware are separate products.
 
 ## Product goal

@@ -1,5 +1,7 @@
 # Hardware test session — first pass
 
+> Historical design notes. The [current development plan](PLAN.md) supersedes this document's sequencing and status; detailed design remains for reference.
+
 Status: scheduled, no test observations yet. Starting point: original factory
 camera, unmodified settings, stock recording card left alone. No firmware
 installation or replacement is part of this session.

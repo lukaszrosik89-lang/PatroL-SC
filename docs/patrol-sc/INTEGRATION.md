@@ -1,5 +1,7 @@
 # Camera integration design (not implemented)
 
+> Historical design notes. The [current development plan](PLAN.md) supersedes this document's sequencing and status; detailed design remains for reference.
+
 This document follows the upstream source of the fork's base commit. No camera
 commands or installation are involved in this stage.
 
