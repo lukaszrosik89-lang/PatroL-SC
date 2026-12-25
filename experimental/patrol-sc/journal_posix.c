@@ -62,6 +62,23 @@ static int posix_commit(void *ctx,const uint8_t data[PSC_JOURNAL_BYTES]) {
     /* A failure here is ambiguous: no motor/recording action is allowed. */
     return fsync(s->dirfd)==0?0:-1;
 }
+static int posix_archive_corrupt(void *ctx,uint64_t revision) {
+    psc_j_posix *s=ctx;
+    struct stat st;
+    if(fstatat(s->dirfd,JNAME,&st,AT_SYMLINK_NOFOLLOW)!=0 || !S_ISREG(st.st_mode))
+        return -1;
+    char archived[96];
+    int n=snprintf(archived,sizeof(archived),"patrol.journal.corrupt.%" PRIu64,revision);
+    if(n<0 || (size_t)n>=sizeof(archived)) return -1;
+    int fd=openat(s->dirfd,JNAME,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0) return -1;
+    int synced=fsync(fd); int closed=close(fd);
+    if(synced!=0 || closed!=0) return -1;
+    /* A hard link preserves the exact original inode before atomic replace.
+     * Never overwrite even an existing archive; fail closed on collision. */
+    if(linkat(s->dirfd,JNAME,s->dirfd,archived,0)!=0) return -1;
+    return fsync(s->dirfd)==0?0:-1;
+}
 psc_j_store psc_j_posix_store(psc_j_posix *s) {
-    return (psc_j_store){s,posix_load,posix_commit};
+    return (psc_j_store){s,posix_load,posix_commit,posix_archive_corrupt};
 }

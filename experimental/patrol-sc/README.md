@@ -7,7 +7,8 @@ recording, firmware installation, or camera wake control is performed.
 ## Time and execution
 
 A pure-C schedule decision function consumes elapsed-time slots. The caller
-supplies a trustworthy clock, current battery and a busy flag; the newest due
+supplies a trustworthy clock (not merely a date in a plausible year range),
+current battery and a busy flag; the newest due
 slot is eligible within a configurable grace period shorter than its interval.
 Older missed slots are never replayed. The 960-second grace in the tests is
 illustrative. Fixed daily local-time or DST settings belong in a separate
@@ -26,20 +27,54 @@ mark it INTERRUPTED. The slot stays consumed and is never replayed; a future
 slot is eligible only after recovery. Success requires verified media final
 close and verified return position outside this module.
 
-The 60-byte versioned little-endian record includes CRC32 for accidental
+The 68-byte V2 little-endian record includes CRC32 for accidental
 corruption detection (not adversarial integrity), revision, schedule, generation,
-due time, and state. Commit failure is ambiguous: poison the handle and refuse
+absolute consumed watermark, clock anchor, and state. Commit failure is ambiguous: poison the handle and refuse
 all side effects until a fresh open and recovery. Storage backend must guarantee
 durable atomic replace and external single-writer synchronization, and never
 silently restore an old committed record. Do not initialize a missing or
-corrupt production journal automatically. The caller must implement explicit
-schedule revision migration and preserve consumed-slot history where needed.
+corrupt production journal automatically. The old 60-byte V1 host prototype format is not silently rewritten; it returns
+a corrupt-format result. An explicit recovery archives the exact old file first.
+No camera integration or deployed production journal exists at this stage.
+
+Schedule changes use `psc_journal_migrate`: open the current revision, require
+strictly higher revision and independently verified UTC migration time, and
+refuse while RESERVED. The new durable cutoff is the maximum of the old consumed
+time, last trusted anchor, and migration time; therefore changing slot phase or
+interval cannot replay a pre-change deadline. The WATERMARK state represents
+only a consumed cutoff, not a successful clip. Failed/ambiguous writes poison
+the handle just as reservations do. A migration commit and configuration storage
+must be jointly coordinated by the future calling application; a mismatch
+remains fail-closed.
+
+The clock anchor is initialized at explicit provisioning from independently
+verified UTC time, and advances on a committed reservation. A sample more
+than 24 h ahead of the anchor returns PSC_CLOCK_FORWARD without writing; a
+sample more than one interval behind the consumed watermark or anchor returns
+PSC_CLOCK_BACKWARD. This is a conservative test policy, not hardware evidence.
+A legitimate prolonged outage needs `psc_journal_confirm_clock` using an
+independent trustworthy source (e.g. authenticated/validated UTC or explicit
+owner confirmation), never merely the suspect sample from begin(). It never
+lowers the consumed cutoff. Small false clock changes are not provably
+detectable from wall time alone; firmware must establish clock trust before
+setting clock_valid. A lost history or future timestamp cannot be silently
+cleared.
+
+Explicit owner-authorized recovery from a corrupt-format/CRC file uses
+`psc_journal_reset_corrupt` with a fresh handle, verified UTC cutoff and new
+configuration revision. It archives the exact old bytes first and suppresses
+slots due at or before that cutoff, since lost history cannot safely be guessed.
+It refuses valid/absent/I/O-error records and an unavailable archive capability.
+It is not automatic boot-time provisioning or a physical recovery procedure.
 
 `journal_posix.c` is a host-only reference adapter: exclusive temporary file in a
 private directory, full write, fsync data, atomic rename, fsync directory.
 An uncertain fsync or rename failure grants no patrol. This is not a claim that
 the camera's SD filesystem or power-cut behavior meets the contract. It requires
 real media tests and a bounded recovery strategy before firmware integration.
+For explicit repair only, the adapter creates a durable hard-link archive
+`patrol.journal.corrupt.<revision>` before replacement, without overwriting an
+existing archive. Filesystem support for this is unverified on camera media.
 The adapter assumes one cooperative writer and a directory owned by the
 application; it does not operate on a recording card.
 
@@ -54,7 +89,7 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -fsanitize=undefined schedule.c 
 
 Verified on GNU C 14.2:
 - scheduler: 23 boundary checks and 40,000 trace decisions;
-- journal: 102,961 assertions, 480 single-bit corruption attempts, 20,000
+- journal: 103,097 assertions, 544 single-bit corruption attempts, 20,000
   wake/reboot simulation steps (1,241 unique granted slots), and real POSIX
   persistence/reopen and damaged-file checks.
 - Injected pre-commit, ambiguous post-replace and readback failures all block
