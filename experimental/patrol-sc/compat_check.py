@@ -2,7 +2,7 @@
 """Read-only AV100 compatibility evidence checker; NO camera I/O or image generation.
 
 Compares four exact partition fingerprints and sizes with the frozen OpenLSC
-baseline in compose.py. It never imports or executes compose.py, accepts only
+baseline in compose.py and a separately reported 6.10.42 candidate. It never imports or executes compose.py, accepts only
 the expected evidence fields, and cannot authorize an installation.
 """
 import argparse
@@ -15,6 +15,14 @@ from pathlib import Path
 
 REQUIRED = ("SPL", "DTB", "KERNEL", "APP2")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
+# Third-party report on one device; diagnostic evidence only. Never a build allowlist.
+# https://github.com/openlsc/firmware/issues/15#issuecomment-8041398381
+REPORTED_61042 = {
+    "SPL": "1bda753961abb49ba9bed9847e673dea3916f83a9ef8dd7af6f7d9ca8bc937ab",
+    "DTB": "f8f239dca8de3f9d0b84faab774ea3c23c6fb98d3a195f8bd4288ca632ed80fe",
+    "KERNEL": "74e2299281b6cf0f9de1f9e5b69d5fab0419e660d7dcde42ad52a4dcd4552dd8",
+    "APP2": "24fe1e4266da8095dd3dfa5e963dbffede20d063788e6d8a565e04acfdf40779"
+}
 EXPECTED_BASE = Path(__file__).resolve().parents[2] / "firmware" / "board" / "av100" / "compose.py"
 
 def baseline(compose_text):
@@ -63,6 +71,17 @@ def compare(expected, evidence):
                         "FINGERPRINT_MISMATCH")
     return result
 
+def classify(frozen, evidence):
+    # The complete tuple must match one profile. No cross-version mix.
+    result = compare(frozen, evidence)
+    if all(v == "MATCH" for v in result.values()):
+        return "FROZEN_BASELINE", result
+    reported = {n: {"size": frozen[n]["size"], "sha256": REPORTED_61042[n]} for n in REQUIRED}
+    candidate_result = compare(reported, evidence)
+    if all(v == "MATCH" for v in candidate_result.values()):
+        return "REPORTED_6.10.42", candidate_result
+    return "UNVERIFIED", result
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path, help="Local JSON with only size and sha256 for SPL, DTB, KERNEL, APP2")
@@ -77,15 +96,18 @@ def main(argv=None):
             text = f.read(4097)
         if len(text) > 4096:
             raise ValueError("evidence exceeds bound")
-        result = compare(baseline(src), json.loads(text, object_pairs_hook=evidence_pairs))
+        profile, result = classify(baseline(src), json.loads(text, object_pairs_hook=evidence_pairs))
     except (OSError, ValueError, SyntaxError, TypeError):
         print("EVIDENCE_INVALID_OR_MISSING — hardware compatibility not established.")
         return 2
     for name, status in result.items():
         print(f"{name}: {status}")
-    if all(v == "MATCH" for v in result.values()):
+    if profile == "FROZEN_BASELINE":
         print("FROZEN_BASELINE_MATCH — not approval to boot, install, or flash.")
         return 0
+    if profile == "REPORTED_6.10.42":
+        print("REPORTED_6.10.42_MATCH — third-party evidence only; composer remains blocked. No boot or flash approved.")
+        return 3
     print("UNVERIFIED — do not bypass the guard; compatibility engineering required.")
     return 1
 

@@ -2,7 +2,12 @@ import copy
 import hashlib
 import json
 import unittest
-from compat_check import baseline, compare, evidence_pairs, REQUIRED
+from compat_check import baseline, compare, evidence_pairs, REQUIRED, classify, REPORTED_61042
+from unittest.mock import patch
+from pathlib import Path
+from contextlib import redirect_stdout
+from io import StringIO
+import compat_check
 
 def fixture():
     # Entirely synthetic hashes and sizes, no vendor bytes.
@@ -50,4 +55,37 @@ class TestEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):baseline(src+"\nSTOCK = {}")
     def test_no_stock(self):
         with self.assertRaises(ValueError):baseline("PARTS=[]")
+class TestReportedVariant(unittest.TestCase):
+    def setUp(self):
+        src, self.frozen = fixture()
+        self.src = src
+        self.reported = {n: {"size": self.frozen[n]["size"], "sha256": REPORTED_61042[n]} for n in REQUIRED}
+    def test_complete_match_is_reported_not_authorized(self):
+        self.assertEqual(classify(self.frozen, self.reported)[0], "REPORTED_6.10.42")
+        self.assertEqual(classify(self.frozen, self.frozen)[0], "FROZEN_BASELINE")
+    def test_mixed_partitions_never_match(self):
+        import itertools
+        for k in range(1, len(REQUIRED)):
+            for names in itertools.combinations(REQUIRED, k):
+                mixed = copy.deepcopy(self.reported)
+                for name in names: mixed[name] = self.frozen[name]
+                self.assertEqual(classify(self.frozen, mixed)[0], "UNVERIFIED")
+    def test_changed_size_and_hash(self):
+        for name in REQUIRED:
+            for field, value in (("size", 0), ("sha256", "0"*64)):
+                bad = copy.deepcopy(self.reported)
+                bad[name][field] = value
+                self.assertEqual(classify(self.frozen, bad)[0], "UNVERIFIED")
+    def test_main_status_codes(self):
+        for evidence, code, label in ((self.frozen, 0, "FROZEN_BASELINE_MATCH"),
+                (self.reported, 3, "REPORTED_6.10.42_MATCH"),
+                (dict(self.reported, SPL=self.frozen["SPL"]), 1, "UNVERIFIED")):
+            out = StringIO()
+            with patch.object(Path, "open", side_effect=[StringIO(self.src), StringIO(json.dumps(evidence))]), redirect_stdout(out):
+                self.assertEqual(compat_check.main(["placeholder.json"]), code)
+            self.assertIn(label, out.getvalue())
+            if code == 3:
+                self.assertIn("composer remains blocked", out.getvalue())
+
 if __name__=="__main__":unittest.main()
+
